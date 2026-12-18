@@ -17,6 +17,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 
@@ -197,6 +198,11 @@ bool isSupportedImageFile(const std::string& filename) {
 
 bool isExportedNoteImagePath(const std::string& path, const std::string& filename) {
   return startsWithPath(path, EXPORTED_NOTES_ROOT) && isSupportedImageFile(filename);
+}
+
+bool shelfFormat(const std::string& path) {
+  return StringUtils::checkFileExtension(path, ".epub") || StringUtils::checkFileExtension(path, ".xtc") ||
+         StringUtils::checkFileExtension(path, ".xtch");
 }
 
 bool canAppendLibraryListItem(const size_t currentSize) {
@@ -421,13 +427,11 @@ std::string LibraryActivity::getBaseFilename(const std::string& filename) const 
  * @return Header text string
  */
 std::string LibraryActivity::getHeaderText() const {
-  // Index mode adds a refresh button to the header; shorten the text so it doesn't overlap it.
-  const size_t maxLen = shouldShowIndexButton() ? 22 : 25;
   if (currentViewMode == ViewMode::TAG_VIEW) {
     if (selectedTagKey_.empty()) {
       return "Categories";
     }
-    return selectedTagKey_ == TAG_UNTAGGED_KEY ? TAG_UNTAGGED_LABEL : truncateTextIfNeeded(selectedTagKey_, maxLen);
+    return selectedTagKey_ == TAG_UNTAGGED_KEY ? TAG_UNTAGGED_LABEL : selectedTagKey_;
   }
 
   if (currentViewMode == ViewMode::SHELF_VIEW) {
@@ -440,7 +444,7 @@ std::string LibraryActivity::getHeaderText() const {
 
   std::string folderName = extractFolderName(basepath);
   std::string header = formatFolderName(folderName);
-  return truncateTextIfNeeded(header, maxLen);
+  return header;
 }
 
 /**
@@ -461,19 +465,6 @@ std::string LibraryActivity::extractFolderName(const std::string& path) const {
   }
 
   return folderName;
-}
-
-/**
- * @brief Truncate text with ellipsis if it exceeds max length
- * @param text The text to truncate
- * @param maxLength Maximum allowed length
- * @return Truncated text
- */
-std::string LibraryActivity::truncateTextIfNeeded(const std::string& text, size_t maxLength) const {
-  if (text.length() > maxLength) {
-    return text.substr(0, maxLength - 3) + "...";
-  }
-  return text;
 }
 
 /**
@@ -516,7 +507,7 @@ int LibraryActivity::drawHeaderButton(const std::string& text, int headerY, int 
  * @return Next button X position
  */
 int LibraryActivity::drawSortButton(int headerY, int headerHeight, int rightX) const {
-  std::string buttonText = getSortButtonText();
+  std::string buttonText = getSortButtonText(currentSortMode);
   bool isSelected = isSortButtonSelected && tabSelectorIndex == 1;
   return drawHeaderButton(buttonText, headerY, headerHeight, rightX, isSelected);
 }
@@ -719,6 +710,8 @@ std::string LibraryActivity::getShelfImagePath(const std::string& bookPath) cons
 
 /** Clears the cached library items so they are reloaded on next access. */
 void LibraryActivity::invalidateLibraryCache() {
+  partialList_ = false;
+  std::vector<uint32_t>().swap(indexedOffsets_);
   cachedLibraryItemsValid_ = false;
   std::vector<LibraryItem>().swap(cachedLibraryItems_);
 }
@@ -908,12 +901,18 @@ void LibraryActivity::loadBooksRecursiveScan() {
 
       std::string filename = name;
       if (isValidBookFile(filename) || isExportedNoteImagePath(fullPath, filename)) {
+        if ((currentViewMode == ViewMode::SHELF_VIEW && !shelfFormat(filename)) ||
+            (currentViewMode == ViewMode::BOOK_LIST_VIEW && isSupportedImageFile(filename))) {
+          file.close();
+          continue;
+        }
         TempBookEntry tempEntry = createTempBookEntry(fullPath, filename, path);
         if (!tempBookMatchesLetterFilter(tempEntry)) {
           file.close();
           continue;
         }
         if (!canAppendLibraryListItem(tempBooks.size())) {
+          partialList_ = true;
           file.close();
           break;
         }
@@ -972,6 +971,7 @@ void LibraryActivity::loadFoldersAndBooksCurrentDirectory() {
             continue;
           }
           if (!canAppendLibraryListItem(tempFolders.size() + tempBooks.size())) {
+            partialList_ = true;
             file.close();
             break;
           }
@@ -1007,6 +1007,7 @@ void LibraryActivity::loadFoldersAndBooksCurrentDirectory() {
             continue;
           }
           if (!canAppendLibraryListItem(tempFolders.size() + tempBooks.size())) {
+            partialList_ = true;
             file.close();
             break;
           }
@@ -1172,13 +1173,12 @@ void LibraryActivity::applyPaginationToCachedItems() {
     // than from the shared book cache, so List/Tag views still show every supported format.
     cachedLibraryItems_.erase(std::remove_if(cachedLibraryItems_.begin(), cachedLibraryItems_.end(),
                                              [](const LibraryItem& item) {
-                                               return item.type == LibraryItem::Type::BOOK &&
-                                                      !StringUtils::checkFileExtension(item.path, ".epub") &&
-                                                      !StringUtils::checkFileExtension(item.path, ".xtc");
+                                               return item.type == LibraryItem::Type::BOOK && !shelfFormat(item.path);
                                              }),
                               cachedLibraryItems_.end());
   }
-  const int totalItems = static_cast<int>(cachedLibraryItems_.size());
+  const int totalItems =
+      static_cast<int>(indexedOffsets_.empty() ? cachedLibraryItems_.size() : indexedOffsets_.size());
   itemsPerPage = isLibraryGridMode()
                      ? GRID_ITEMS_PER_PAGE
                      : (currentViewMode == ViewMode::SHELF_VIEW
@@ -1193,6 +1193,28 @@ void LibraryActivity::applyPaginationToCachedItems() {
   currentPageItems.clear();
   const int startIdx = currentPage * itemsPerPage;
   const int endIdx = std::min(startIdx + itemsPerPage, totalItems);
+  if (!indexedOffsets_.empty()) {
+    FsFile index = SdMan.open("/.metadata/library/library.idx", O_READ);
+    for (int i = startIdx; i < endIdx; ++i) {
+      if (!index || !index.seek(indexedOffsets_[i])) {
+        partialList_ = true;
+        break;
+      }
+      auto book = readBookEntryFromIndex(index);
+      if (book.path.empty()) {
+        partialList_ = true;
+        break;
+      }
+      if (isTagViewMode() || currentSortMode == SortMode::TAG_AZ || currentSortMode == SortMode::TAG_ZA) {
+        const auto tag = findCachedTag(book.path);
+        if (!tag.empty()) book.folderPath = tag;
+      }
+      currentPageItems.push_back({LibraryItem::Type::BOOK, getBaseFilename(book.path), std::move(book.displayName),
+                                  std::move(book.path), std::move(book.folderPath)});
+    }
+    cachedLibraryItemsValid_ = !currentPageItems.empty();
+    return;
+  }
   for (int i = startIdx; i < endIdx; ++i) {
     currentPageItems.push_back(cachedLibraryItems_[static_cast<size_t>(i)]);
   }
@@ -1213,6 +1235,7 @@ void LibraryActivity::applyPaginationToBooks(const std::vector<TempBookEntry>& t
       continue;
     }
     if (!canAppendLibraryListItem(cachedLibraryItems_.size())) {
+      partialList_ = true;
       break;
     }
     LibraryItem item;
@@ -1298,6 +1321,7 @@ void LibraryActivity::combineAndPaginateItems(const std::vector<LibraryItem>& te
       continue;
     }
     if (!canAppendLibraryListItem(cachedLibraryItems_.size())) {
+      partialList_ = true;
       break;
     }
     cachedLibraryItems_.push_back(folder);
@@ -1308,6 +1332,7 @@ void LibraryActivity::combineAndPaginateItems(const std::vector<LibraryItem>& te
       continue;
     }
     if (!canAppendLibraryListItem(cachedLibraryItems_.size())) {
+      partialList_ = true;
       break;
     }
     LibraryItem item;
@@ -1332,7 +1357,10 @@ bool LibraryActivity::restoreSelectionToPath(const std::string& path) {
 
   for (int page = 0; page < totalPages; ++page) {
     currentPage = page;
-    loadAllBooksRecursive();
+    if (cachedLibraryItemsValid_)
+      applyPaginationToCachedItems();
+    else
+      loadAllBooksRecursive();
     for (int i = 0; i < static_cast<int>(currentPageItems.size()); ++i) {
       if (normalizeLibraryPath(currentPageItems[i].path) == targetPath) {
         selectorIndex = i;
@@ -1346,7 +1374,10 @@ bool LibraryActivity::restoreSelectionToPath(const std::string& path) {
   }
 
   currentPage = std::max(0, std::min(originalPage, totalPages - 1));
-  loadAllBooksRecursive();
+  if (cachedLibraryItemsValid_)
+    applyPaginationToCachedItems();
+  else
+    loadAllBooksRecursive();
   return false;
 }
 
@@ -1360,7 +1391,10 @@ bool LibraryActivity::restoreSelectionToTag(const std::string& tagKey) {
 
   for (int page = 0; page < totalPages; ++page) {
     currentPage = page;
-    loadAllBooksRecursive();
+    if (cachedLibraryItemsValid_)
+      applyPaginationToCachedItems();
+    else
+      loadAllBooksRecursive();
     for (int i = 0; i < static_cast<int>(currentPageItems.size()); ++i) {
       if (currentPageItems[i].type == LibraryItem::Type::FOLDER && currentPageItems[i].path == tagKey) {
         selectorIndex = i;
@@ -1374,7 +1408,10 @@ bool LibraryActivity::restoreSelectionToTag(const std::string& tagKey) {
   }
 
   currentPage = std::max(0, std::min(originalPage, totalPages - 1));
-  loadAllBooksRecursive();
+  if (cachedLibraryItemsValid_)
+    applyPaginationToCachedItems();
+  else
+    loadAllBooksRecursive();
   return false;
 }
 
@@ -1449,6 +1486,7 @@ void LibraryActivity::render() const {
   const bool canUseShelfBuffer = !isIndexing_ && !isInitialLoading_ && canUseLibraryShelfBuffer();
   if (canUseShelfBuffer && restoreLibraryShelfBuffer()) {
     drawShelfSelectionOverlay(gridStartY);
+    if (sortChoice_ >= 0) renderSortPicker();
     if (letterPickerVisible_) {
       renderLetterFilterPicker();
     }
@@ -1471,6 +1509,7 @@ void LibraryActivity::render() const {
     containerWidth -= 64;
   }
 
+  headerText = renderer.text.truncate(ATKINSON_HYPERLEGIBLE_12_FONT_ID, headerText.c_str(), containerWidth - 30);
   bool headerSelected = isHeaderButtonSelected && tabSelectorIndex == 1;
   if (headerSelected)
     renderer.rectangle.fill(0, headerY, containerWidth, headerHeight, static_cast<int>(GfxRenderer::FillTone::Ink));
@@ -1504,6 +1543,7 @@ void LibraryActivity::render() const {
     freeLibraryShelfBuffer();
   }
 
+  if (sortChoice_ >= 0) renderSortPicker();
   if (letterPickerVisible_) {
     renderLetterFilterPicker();
   }
@@ -1959,6 +1999,10 @@ void LibraryActivity::loop() {
     updateRequired = true;
   }
 
+  if (sortChoice_ >= 0) {
+    handleSortPicker();
+    return;
+  }
   if (letterPickerVisible_) {
     handleLetterFilterPickerInput();
     return;
@@ -2251,7 +2295,7 @@ void LibraryActivity::handleConfirmAction(int itemCount) {
   }
 
   if (isSortButtonSelected) {
-    cycleSortMode();
+    openSortPicker();
     updateRequired = true;
     return;
   }
@@ -2492,48 +2536,56 @@ void LibraryActivity::handleLetterFilterPickerInput() {
 }
 
 /**
- * @brief Cycle through sort modes
+ * @brief Choose sort order before reloading the library
  */
-void LibraryActivity::cycleSortMode() {
-  if (SETTINGS.librarySortEnabled == 0) {
-    return;
-  }
-  favoritesPromoted = false;
-  switch (currentSortMode) {
-    case SortMode::TITLE_AZ:
-      currentSortMode = SortMode::TITLE_ZA;
-      break;
-    case SortMode::TITLE_ZA:
-      currentSortMode = SortMode::GROUP_AZ;
-      break;
-    case SortMode::GROUP_AZ:
-      currentSortMode = SortMode::GROUP_ZA;
-      break;
-    case SortMode::GROUP_ZA:
-      currentSortMode = SortMode::READING_AZ;
-      break;
-    case SortMode::READING_AZ:
-      currentSortMode = SortMode::READING_ZA;
-      break;
-    case SortMode::READING_ZA:
-      currentSortMode = SETTINGS.useLibraryIndex ? SortMode::TAG_AZ : SortMode::TITLE_AZ;
-      break;
-    case SortMode::TAG_AZ:
-      currentSortMode = SortMode::TAG_ZA;
-      break;
-    case SortMode::TAG_ZA:
-      currentSortMode = SortMode::TITLE_AZ;
-      break;
-  }
-
-  loadAllBooksRecursive();
-
-  selectorIndex = -1;
-  isHeaderButtonSelected = false;
-  isIndexButtonSelected = false;
-  isSortButtonSelected = true;
-  listScrollOffset = 0;
+void LibraryActivity::openSortPicker() {
+  if (!SETTINGS.librarySortEnabled) return;
+  sortChoice_ = static_cast<int>(currentSortMode);
   updateRequired = true;
+}
+
+void LibraryActivity::handleSortPicker() {
+  const int count = SETTINGS.useLibraryIndex ? 8 : 6;
+  using Button = MappedInputManager::Button;
+  if (Activity::mappedInput.wasReleased(Button::Back)) {
+    sortChoice_ = -1;
+  } else if (Activity::mappedInput.wasPressed(Button::Up)) {
+    sortChoice_ = (sortChoice_ + count - 1) % count;
+  } else if (Activity::mappedInput.wasPressed(Button::Down)) {
+    sortChoice_ = (sortChoice_ + 1) % count;
+  } else if (Activity::mappedInput.wasReleased(Button::Confirm)) {
+    const auto selected = static_cast<SortMode>(sortChoice_);
+    sortChoice_ = -1;
+    if (selected != currentSortMode || favoritesPromoted) {
+      currentSortMode = selected;
+      favoritesPromoted = false;
+      currentPage = 0;
+      listScrollOffset = 0;
+      selectorIndex = -1;
+      loadAllBooksRecursive();
+    }
+  } else
+    return;
+  updateRequired = true;
+}
+
+void LibraryActivity::renderSortPicker() const {
+  const int count = SETTINGS.useLibraryIndex ? 8 : 6;
+  constexpr int font = ATKINSON_HYPERLEGIBLE_10_FONT_ID;
+  const int row = std::min(44, (renderer.getScreenHeight() - 24) / (count + 2));
+  const int width = std::min(320, renderer.getScreenWidth() - 32);
+  const int x = (renderer.getScreenWidth() - width) / 2;
+  const int y = (renderer.getScreenHeight() - row * (count + 2)) / 2;
+  const int pad = (row - renderer.text.getLineHeight(font)) / 2;
+  renderer.rectangle.fill(x, y, width, row * (count + 2), false);
+  renderer.rectangle.render(x, y, width, row * (count + 2), true);
+  renderer.text.centered(font, y + pad, "Sort by", true, EpdFontFamily::BOLD);
+  for (int i = 0; i < count; ++i) {
+    const int top = y + row * (i + 1);
+    if (i == sortChoice_) renderer.rectangle.fill(x + 4, top, width - 8, row, true);
+    renderer.text.centered(font, top + pad, getSortButtonText(static_cast<SortMode>(i)).c_str(), i != sortChoice_);
+  }
+  renderer.text.centered(font, y + row * (count + 1) + pad, "Back cancels");
 }
 
 /**
@@ -2552,11 +2604,11 @@ void LibraryActivity::resetLibraryView() {
  * @brief Get the text for the sort button based on current sort mode
  * @return Sort button text
  */
-std::string LibraryActivity::getSortButtonText() const {
+std::string LibraryActivity::getSortButtonText(SortMode mode) const {
   if (SETTINGS.librarySortEnabled == 0) {
     return "A-Z";
   }
-  switch (currentSortMode) {
+  switch (mode) {
     case SortMode::TITLE_AZ:
       return "Title A-Z";
     case SortMode::TITLE_ZA:
@@ -2628,7 +2680,8 @@ int LibraryActivity::renderLibrarySubheading(int startY) const {
       leftText = "Library";
     }
   } else {
-    const int itemCount = static_cast<int>(cachedLibraryItems_.size());
+    const int itemCount =
+        static_cast<int>(indexedOffsets_.empty() ? cachedLibraryItems_.size() : indexedOffsets_.size());
     char buffer[24];
     snprintf(buffer, sizeof(buffer), "%d item%s", itemCount, itemCount == 1 ? "" : "s");
     leftText = buffer;
@@ -2642,6 +2695,7 @@ int LibraryActivity::renderLibrarySubheading(int startY) const {
     leftText = filtered;
   }
 
+  if (partialList_) leftText = "Partial list · Hold Back to filter";
   char pageText[24];
   snprintf(pageText, sizeof(pageText), "Page %d - %d", currentPage + 1, std::max(1, totalPages));
   const int pageW = renderer.text.getWidth(fontId, pageText);
@@ -3078,12 +3132,16 @@ void LibraryActivity::ensureTagEntriesLoaded() {
   }
   cachedTagEntries_.clear();
   BookTags::load(cachedTagEntries_);
+  std::sort(cachedTagEntries_.begin(), cachedTagEntries_.end(),
+            [](const BookTags::Entry& a, const BookTags::Entry& b) { return a.path < b.path; });
   cachedTagEntriesLoaded_ = true;
 }
 
 /** Returns the cached tag key for a book path, or an empty string if none is cached. */
 std::string LibraryActivity::findCachedTag(const std::string& path) const {
-  return BookTags::find(cachedTagEntries_, path);
+  auto it = std::lower_bound(cachedTagEntries_.begin(), cachedTagEntries_.end(), path,
+                             [](const BookTags::Entry& entry, const std::string& key) { return entry.path < key; });
+  return it != cachedTagEntries_.end() && it->path == path ? it->tag : "";
 }
 
 /**
@@ -3097,6 +3155,19 @@ void LibraryActivity::loadBooksFromIndex(FsFile& idxFile, const std::string& cle
   if (useTags) {
     ensureTagEntriesLoaded();
   }
+  // Only transient sort keys and offsets scale with the collection. Paths and
+  // display strings are read for the visible page after sorting.
+  struct Key {
+    uint32_t offset;
+    int priority;
+    std::string primary;
+    std::string secondary;
+  };
+  std::deque<Key> keys;
+  const auto mode = SETTINGS.librarySortEnabled ? currentSortMode : SortMode::TITLE_AZ;
+  const bool byTag = mode == SortMode::TAG_AZ || mode == SortMode::TAG_ZA;
+  const bool byFolder = mode == SortMode::GROUP_AZ || mode == SortMode::GROUP_ZA;
+  const bool byStatus = mode == SortMode::READING_AZ || mode == SortMode::READING_ZA;
   std::vector<LibraryItem> tagFolders;
   size_t indexEntries = 0;
 
@@ -3105,7 +3176,13 @@ void LibraryActivity::loadBooksFromIndex(FsFile& idxFile, const std::string& cle
     if (idxFile.read(&marker, 1) != 1) break;
 
     if (marker == 0x01) {
+      const uint32_t offset = idxFile.position();
       TempBookEntry tempEntry = readBookEntryFromIndex(idxFile);
+      if (tempEntry.path.empty()) {
+        partialList_ = true;
+        break;
+      }
+      if (currentViewMode == ViewMode::SHELF_VIEW && !shelfFormat(tempEntry.path)) continue;
       if (useTags) {
         tempEntry.tag = findCachedTag(tempEntry.path);
         tempEntry.folderPath = tempEntry.tag.empty() ? tempEntry.folderPath : tempEntry.tag;
@@ -3133,6 +3210,7 @@ void LibraryActivity::loadBooksFromIndex(FsFile& idxFile, const std::string& cle
             continue;
           }
           if (!canAppendLibraryListItem(tagFolders.size())) {
+            partialList_ = true;
             break;
           }
           tagFolders.push_back(tagItem);
@@ -3154,11 +3232,27 @@ void LibraryActivity::loadBooksFromIndex(FsFile& idxFile, const std::string& cle
           }
           continue;
         }
-        if (!canAppendLibraryListItem(tempBooks.size())) {
+        // Preserve the heap reserve for the renderer and the final offset array.
+#ifndef SIMULATOR
+        if (ESP.getFreeHeap() < LIBRARY_MIN_FREE_HEAP_FOR_APPEND + (keys.size() + 1) * sizeof(uint32_t)) {
+          partialList_ = true;
           break;
         }
-        tempEntry.isFavorite = isBookMarked(tempEntry.path);
-        tempBooks.push_back(tempEntry);
+#endif
+        int priority = SETTINGS.librarySortEnabled && favoritesPromoted && tempEntry.isFavorite;
+        if (byStatus) {
+          const auto flags = getBookStateFlags(tempEntry.path);
+          priority = flags & BOOK_STATE_FINISHED ? 0 : (flags & BOOK_STATE_READING ? 2 : 1);
+        }
+        std::string group;
+        if (byFolder) group = std::move(tempEntry.folderPath);
+        if (byTag) group = tempEntry.tag.empty() && mode == SortMode::TAG_AZ ? "zzzzzz untagged" : tempEntry.tag;
+        if (byFolder || byTag) {
+          std::transform(group.begin(), group.end(), group.begin(), [](unsigned char ch) { return std::tolower(ch); });
+          keys.push_back({offset, priority, std::move(group), std::move(tempEntry.sortKey)});
+        } else {
+          keys.push_back({offset, priority, std::move(tempEntry.sortKey), {}});
+        }
         if ((++indexEntries % 64u) == 0u) {
           yield();
         }
@@ -3189,8 +3283,18 @@ void LibraryActivity::loadBooksFromIndex(FsFile& idxFile, const std::string& cle
     return;
   }
 
-  sortTempBooks(tempBooks);
-  applyPaginationToBooks(tempBooks);
+  const bool descending = mode == SortMode::TITLE_ZA || mode == SortMode::READING_ZA || mode == SortMode::GROUP_ZA ||
+                          mode == SortMode::TAG_ZA;
+  std::sort(keys.begin(), keys.end(), [descending](const Key& a, const Key& b) {
+    if (a.priority != b.priority) return a.priority > b.priority;
+    if (a.primary != b.primary) return descending ? a.primary > b.primary : a.primary < b.primary;
+    if (a.secondary != b.secondary) return a.secondary < b.secondary;
+    return a.offset < b.offset;
+  });
+  indexedOffsets_.reserve(keys.size());
+  for (const auto& key : keys) indexedOffsets_.push_back(key.offset);
+  keys.clear();
+  applyPaginationToCachedItems();
 }
 
 /**
@@ -3229,6 +3333,7 @@ void LibraryActivity::loadFoldersFromIndex(FsFile& idxFile, const std::string& c
           continue;
         }
         if (!canAppendLibraryListItem(tempFolders.size() + tempBooks.size())) {
+          partialList_ = true;
           break;
         }
         tempEntry.isFavorite = isBookMarked(tempEntry.path);
@@ -3248,6 +3353,7 @@ void LibraryActivity::loadFoldersFromIndex(FsFile& idxFile, const std::string& c
           continue;
         }
         if (!canAppendLibraryListItem(tempFolders.size() + tempBooks.size())) {
+          partialList_ = true;
           break;
         }
         tempFolders.push_back(folderItem);
@@ -3274,35 +3380,19 @@ void LibraryActivity::loadFoldersFromIndex(FsFile& idxFile, const std::string& c
 TempBookEntry LibraryActivity::readBookEntryFromIndex(FsFile& idxFile) {
   TempBookEntry tempEntry;
 
-  uint16_t pLen;
-  idxFile.read(&pLen, sizeof(pLen));
+  uint16_t pLen = 0;
+  if (idxFile.read(&pLen, sizeof(pLen)) != sizeof(pLen) || !pLen || pLen > 4096) return {};
   tempEntry.path.resize(pLen);
-  if (pLen > 0) {
-    idxFile.read(&tempEntry.path[0], pLen);
-  }
-
-  uint8_t nLen;
-  idxFile.read(&nLen, sizeof(nLen));
-  idxFile.seek(idxFile.position() + nLen);
-
-  uint8_t dLen;
-  idxFile.read(&dLen, sizeof(dLen));
-  tempEntry.displayName.resize(dLen);
-  if (dLen > 0) {
-    idxFile.read(&tempEntry.displayName[0], dLen);
-  }
-
-  uint8_t fLen;
-  idxFile.read(&fLen, sizeof(fLen));
-  tempEntry.folderPath.resize(fLen);
-  if (fLen > 0) {
-    idxFile.read(&tempEntry.folderPath[0], fLen);
-  }
-
-  size_t pos;
-  while ((pos = tempEntry.path.find("’")) != std::string::npos) {
-    tempEntry.path.replace(pos, 3, "'");
-  }
+  if (idxFile.read(&tempEntry.path[0], pLen) != pLen) return {};
+  uint8_t nLen = 0;
+  if (idxFile.read(&nLen, 1) != 1 || !idxFile.seek(idxFile.position() + nLen)) return {};
+  auto readField = [&](std::string& field) {
+    uint8_t len = 0;
+    if (idxFile.read(&len, 1) != 1) return false;
+    field.resize(len);
+    return len == 0 || idxFile.read(&field[0], len) == len;
+  };
+  if (!readField(tempEntry.displayName) || !readField(tempEntry.folderPath)) return {};
 
   tempEntry.sortKey = tempEntry.displayName;
   std::transform(tempEntry.sortKey.begin(), tempEntry.sortKey.end(), tempEntry.sortKey.begin(), ::tolower);

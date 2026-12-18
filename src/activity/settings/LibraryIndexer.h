@@ -34,7 +34,7 @@ class LibraryIndexer {
       } else {
         const char* ext = strrchr(name, '.');
         if (ext && (strcasecmp(ext, ".epub") == 0 || strcasecmp(ext, ".txt") == 0 || strcasecmp(ext, ".md") == 0 ||
-                    strcasecmp(ext, ".xtc") == 0 || strcasecmp(ext, ".xtch") == 0)) {
+                    strcasecmp(ext, ".xtc") == 0 || strcasecmp(ext, ".xtch") == 0 || strcasecmp(ext, ".mobi") == 0)) {
           count++;
         }
       }
@@ -136,7 +136,7 @@ class LibraryIndexer {
       } else {
         const char* ext = strrchr(name, '.');
         if (ext && (strcasecmp(ext, ".epub") == 0 || strcasecmp(ext, ".txt") == 0 || strcasecmp(ext, ".md") == 0 ||
-                    strcasecmp(ext, ".xtc") == 0 || strcasecmp(ext, ".xtch") == 0)) {
+                    strcasecmp(ext, ".xtc") == 0 || strcasecmp(ext, ".xtch") == 0 || strcasecmp(ext, ".mobi") == 0)) {
           uint8_t bookMarker = 0x01;
           idxFile.write(&bookMarker, 1);
 
