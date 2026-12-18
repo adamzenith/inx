@@ -52,9 +52,10 @@ class TxtReaderActivity final : public ActivityWithSubactivity {
 
   void initializeReader();
   bool loadPageAtOffset(size_t offset, std::vector<std::string>& outLines, size_t& nextOffset);
-  void buildPageIndex();
+  bool buildPageIndex();
   bool loadPageIndexCache();
   void savePageIndexCache() const;
+  mutable int64_t savedPage_ = -1;
   void saveProgress() const;
   void loadProgress();
 

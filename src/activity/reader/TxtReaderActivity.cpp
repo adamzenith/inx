@@ -27,7 +27,7 @@ constexpr int emptyLinesPerTextLine = 2;
 constexpr size_t CHUNK_SIZE = 8 * 1024;
 
 constexpr uint32_t CACHE_MAGIC = 0x54585449;
-constexpr uint8_t CACHE_VERSION = 2;
+constexpr uint8_t CACHE_VERSION = 3;
 }  // namespace
 
 void TxtReaderActivity::taskTrampoline(void* param) {
@@ -196,9 +196,7 @@ void TxtReaderActivity::initializeReader() {
                 linesPerPage);
 
   if (!loadPageIndexCache()) {
-    buildPageIndex();
-
-    savePageIndexCache();
+    if (buildPageIndex()) savePageIndexCache();
   }
 
   loadProgress();
@@ -206,7 +204,7 @@ void TxtReaderActivity::initializeReader() {
   initialized = true;
 }
 
-void TxtReaderActivity::buildPageIndex() {
+bool TxtReaderActivity::buildPageIndex() {
   pageOffsets.clear();
   pageOffsets.push_back(0);
 
@@ -239,8 +237,10 @@ void TxtReaderActivity::buildPageIndex() {
     }
   }
 
+  if (!fileSize || offset < fileSize) pageOffsets.clear();
   totalPages = pageOffsets.size();
   Serial.printf("[%lu] [TRS] Built page index: %d pages\n", millis(), totalPages);
+  return offset == fileSize;
 }
 
 bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>& outLines, size_t& nextOffset) {
@@ -302,31 +302,39 @@ bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>
         break;
       }
 
-      int lineWidth = renderer.text.getWidth(cachedFontId, line.c_str());
-
-      if (lineWidth <= viewportWidth) {
+      // Grow a prefix until it overflows, then search only that interval.
+      // The measured strings end at UTF-8 boundaries and use the actual font metrics.
+      const auto boundary = [&](size_t n) {
+        while (n && n < line.size() && (line[n] & 0xc0) == 0x80) --n;
+        return n;
+      };
+      const auto fits = [&](size_t n) {
+        return renderer.text.getWidth(cachedFontId, line.substr(0, boundary(n)).c_str()) <= viewportWidth;
+      };
+      size_t low = 0, high = std::min<size_t>(32, line.size());
+      while (fits(high)) {
+        low = high;
+        if (high == line.size()) break;
+        high = std::min(high * 2, line.size());
+      }
+      if (low == line.size()) {
         outLines.push_back(line);
-        lineBytePos = displayLen;
         line.clear();
         break;
       }
-
-      size_t breakPos = line.length();
-      while (breakPos > 0 && renderer.text.getWidth(cachedFontId, line.substr(0, breakPos).c_str()) > viewportWidth) {
-        size_t spacePos = line.rfind(' ', breakPos - 1);
-        if (spacePos != std::string::npos && spacePos > 0) {
-          breakPos = spacePos;
-        } else {
-          breakPos--;
-
-          while (breakPos > 0 && (line[breakPos] & 0xC0) == 0x80) {
-            breakPos--;
-          }
-        }
+      while (high > low + 1) {
+        const size_t mid = (low + high) / 2;
+        if (fits(mid))
+          low = mid;
+        else
+          high = mid;
       }
-
-      if (breakPos == 0) {
+      size_t breakPos = boundary(low);
+      const size_t space = line.rfind(' ', breakPos);
+      if (space != std::string::npos && space > 0) breakPos = space;
+      if (!breakPos) {
         breakPos = 1;
+        while (breakPos < line.size() && (line[breakPos] & 0xc0) == 0x80) ++breakPos;
       }
 
       outLines.push_back(line.substr(0, breakPos));
@@ -340,7 +348,7 @@ bool TxtReaderActivity::loadPageAtOffset(size_t offset, std::vector<std::string>
     }
 
     if (line.empty()) {
-      pos = lineEnd + 1;
+      pos = lineEnd + (lineEnd < chunkSize ? 1 : 0);
     } else {
       pos = pos + lineBytePos;
       break;
@@ -373,7 +381,9 @@ void TxtReaderActivity::renderScreen() {
 
   if (pageOffsets.empty()) {
     renderer.clearScreen();
-    renderer.text.centered(ATKINSON_HYPERLEGIBLE_12_FONT_ID, 300, "Empty file", true, EpdFontFamily::BOLD);
+    renderer.text.centered(ATKINSON_HYPERLEGIBLE_12_FONT_ID, 300,
+                           txt->getFileSize() ? "Indexing failed · Reopen to retry" : "Empty file", true,
+                           EpdFontFamily::BOLD);
     renderer.displayBuffer();
     return;
   }
@@ -384,7 +394,10 @@ void TxtReaderActivity::renderScreen() {
   size_t offset = pageOffsets[currentPage];
   size_t nextOffset;
   currentPageLines.clear();
-  loadPageAtOffset(offset, currentPageLines, nextOffset);
+  if (!loadPageAtOffset(offset, currentPageLines, nextOffset)) {
+    ScreenComponents::drawPopup(renderer, "Unable to read page");
+    return;
+  }
 
   renderer.clearScreen();
   renderPage();
@@ -533,14 +546,15 @@ void TxtReaderActivity::renderStatusBar(const int orientedMarginRight, const int
 }
 
 void TxtReaderActivity::saveProgress() const {
-  FsFile f;
-  if (SdMan.openFileForWrite("TRS", txt->getCachePath() + "/progress.bin", f)) {
+  if (savedPage_ == currentPage) return;
+  FsFile f = SdMan.open((txt->getCachePath() + "/progress.bin").c_str(), O_RDWR | O_CREAT);
+  if (f) {
     uint8_t data[4];
     data[0] = currentPage & 0xFF;
     data[1] = (currentPage >> 8) & 0xFF;
     data[2] = 0;
     data[3] = 0;
-    f.write(data, 4);
+    if (f.write(data, 4) == 4 && f.sync()) savedPage_ = currentPage;
     f.close();
   }
 }
@@ -635,14 +649,17 @@ bool TxtReaderActivity::loadPageIndexCache() {
     return false;
   }
 
-  uint32_t numPages;
+  uint32_t numPages = 0;
   serialization::readPod(f, numPages);
 
+  if (!numPages || numPages > (f.fileSize() - f.position()) / sizeof(uint32_t)) return false;
   pageOffsets.clear();
 
   for (uint32_t i = 0; i < numPages; i++) {
-    uint32_t offset;
-    serialization::readPod(f, offset);
+    uint32_t offset = 0;
+    if (f.read(&offset, sizeof(offset)) != sizeof(offset) || offset >= fileSize ||
+        (i == 0 ? offset != 0 : offset <= pageOffsets.back()))
+      return false;
     pageOffsets.push_back(offset);
   }
 

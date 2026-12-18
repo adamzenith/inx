@@ -5,6 +5,7 @@
 
 #include "ClearCacheActivity.h"
 
+#include <Epub.h>
 #include <GfxRenderer.h>
 #include <HardwareSerial.h>
 #include <SDCardManager.h>
@@ -210,7 +211,7 @@ void ClearCacheActivity::clearCache() {
         if (strncmp(name, "txt_", 4) == 0) {
           const std::string path = std::string("/.system/") + name;
           entry.close();
-          tryRemoveTree(path.c_str());
+          tryRemoveFile((path + "/index.bin").c_str());
           continue;
         }
       }
@@ -224,14 +225,26 @@ void ClearCacheActivity::clearCache() {
     tryRemoveTree("/.display-cache");
   }
   if (selectedGroups[GROUP_BOOK]) {
-    tryRemoveTree("/.metadata/epub");
-    tryRemoveTree("/.metadata/xtc");
+    for (const char* parent : {"/.metadata/epub", "/.metadata/xtc"}) {
+      FsFile root = SdMan.open(parent);
+      if (!root || !root.isDirectory()) continue;
+      while (FsFile child = root.openNextFile()) {
+        if (!child.isDirectory()) continue;
+        char name[128]{};
+        child.getName(name, sizeof(name));
+        child.close();
+        if (!*name || strspn(name, "0123456789") != strlen(name)) continue;
+        if (Epub::clearGeneratedFiles(std::string(parent) + "/" + name))
+          ++clearedCount;
+        else
+          ++failedCount;
+      }
+    }
     removeSystemTxtCaches();
   }
   if (selectedGroups[GROUP_RECENT]) {
     tryRemoveFile("/.metadata/recent.bin");
-    tryRemoveFile("/.metadata/books.bin");
-    tryRemoveTree("/.metadata/library");
+    tryRemoveFile("/.metadata/library/library.idx");
   }
   if (selectedGroups[GROUP_NETWORK]) {
     tryRemoveFile("/.system/wifi.bin");
@@ -247,7 +260,7 @@ void ClearCacheActivity::clearCache() {
 
   if (selectedGroups[GROUP_RECENT]) {
     RECENT_BOOKS.clear(false);
-    BOOK_STATE.clear(false);
+    // Favorites, tags and reading state are independent of recent history.
   }
   if (selectedGroups[GROUP_NETWORK]) {
     (void)WIFI_STORE.loadFromFile();

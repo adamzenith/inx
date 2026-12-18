@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 
 /**
  * @file Epub.h
@@ -28,6 +29,8 @@ class Epub {
   std::string filepath;
   std::string contentBasePath;
   std::string cachePath;
+  mutable int progressSpine_ = -1;
+  mutable size_t progressStart_ = 0, progressEnd_ = 0, bookSize_ = 0;
   std::unique_ptr<BookMetadataCache> bookMetadataCache;
   mutable std::unique_ptr<CssParser> parsedCssParser_;
   mutable bool parsedCssLoaded_ = false;
@@ -56,7 +59,10 @@ class Epub {
   /** Fast metadata-cache probe. Does not parse the EPUB or build missing cache files. */
   bool hasMetadataCache() const;
   bool isLoaded() const;
+  // Only derived data may be removed by automatic recovery or file replacement.
   bool clearCache();
+  static bool clearGeneratedFiles(const std::string& cachePath);
+  bool deleteAllBookData();
   void setupCacheDir() const;
 
   std::string getCacheImgPath(const std::string& internalHref) const;
@@ -91,7 +97,8 @@ class Epub {
 
   uint8_t* readItemContentsToBytes(const std::string& itemHref, size_t* size = nullptr,
                                    bool trailingNullByte = false) const;
-  bool readItemContentsToStream(const std::string& itemHref, Print& out, size_t chunkSize) const;
+  bool readItemContentsToStream(const std::string& itemHref, Print& out, size_t chunkSize,
+                                const std::function<bool()>& shouldAbort = nullptr) const;
   bool getItemSize(const std::string& itemHref, size_t* size) const;
 
   int getSpineItemsCount() const;

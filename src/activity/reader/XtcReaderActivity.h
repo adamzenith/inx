@@ -62,6 +62,7 @@ class XtcReaderActivity final : public ActivityWithSubactivity {
   void openMenuDrawer();
   void turnPage(bool forward, int skipAmount = 1);
   int chapterIndexForCurrentPage() const;
+  mutable int64_t savedPage_ = -1;
   void saveProgress() const;
   void loadProgress();
   void ensureThumbnailExists();

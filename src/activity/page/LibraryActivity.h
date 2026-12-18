@@ -166,6 +166,11 @@ class LibraryActivity final : public Activity, public Menu {
   bool isSortButtonSelected = false;        ///< Whether sort button is selected
   bool favoriteLongPressProcessed = false;  ///< Flag to prevent duplicate favorite toggles
   bool backLongPressProcessed_ = false;     ///< Prevents Back long-press filter picker from firing twice
+  int sortChoice_ = -1;
+  bool partialList_ = false;
+  std::vector<uint32_t> indexedOffsets_;
+  void renderSortPicker() const;
+  void handleSortPicker();
   bool letterPickerVisible_ = false;        ///< Whether the library letter filter picker is open
   bool letterPickerIgnoreBackRelease_ = false;
   int letterPickerPage_ = 0;      ///< 0=A-I, 1=J-R, 2=S-Z
@@ -531,9 +536,9 @@ class LibraryActivity final : public Activity, public Menu {
   void applyPaginationToBooks(const std::vector<TempBookEntry>& tempBooks);
 
   /**
-   * @brief Cycle through sort modes
+   * @brief Choose sort order before reloading the library
    */
-  void cycleSortMode();
+  void openSortPicker();
 
   /**
    * @brief Reset the library view state
@@ -562,14 +567,6 @@ class LibraryActivity final : public Activity, public Menu {
   std::string extractFolderName(const std::string& path) const;
 
   /**
-   * @brief Truncate text with ellipsis if it exceeds max length
-   * @param text The text to truncate
-   * @param maxLength Maximum allowed length
-   * @return Truncated text
-   */
-  std::string truncateTextIfNeeded(const std::string& text, size_t maxLength) const;
-
-  /**
    * @brief Get the header text based on current path and view mode
    * @return Header text string
    */
@@ -579,7 +576,7 @@ class LibraryActivity final : public Activity, public Menu {
    * @brief Get the text for the sort button based on current sort mode
    * @return Sort button text
    */
-  std::string getSortButtonText() const;
+  std::string getSortButtonText(SortMode mode) const;
 
   /**
    * @brief Task trampoline for display task

@@ -16,6 +16,9 @@ jobs:
         with:
           python-version: '3.14'
 
+      - name: Run reader and upload regression tests
+        run: python3 test/reader_regression.py
+
       - name: Install PlatformIO Core
         run: pip install --upgrade platformio
 

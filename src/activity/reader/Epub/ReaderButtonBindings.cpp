@@ -44,13 +44,14 @@ bool ReaderButtonBindings::handleButton(EpubActivity& act, const MappedInputMana
   // A tap that started and ended while the loop was blocked (typically during an e-ink refresh, when the
   // buttons are still sampled) shows up as a press and a release in the same frame, never as a held button.
   if (!isPressed && !state.active && act.mappedInput.wasPressed(button) && act.mappedInput.wasReleased(button)) {
-    dispatch(act, shortAction);
+    const bool held = act.mappedInput.getHeldTime() >= kLongPressMs;
+    dispatch(act, held && longAction != SystemSetting::BTN_ACTION_NONE ? longAction : shortAction);
     return true;
   }
 
   if (isPressed && !state.active) {
     state.active = true;
-    state.pressStartMs = now;
+    state.pressStartMs = now - act.mappedInput.getHeldTime();
     state.longFired = false;
     if (longAction == SystemSetting::BTN_ACTION_NONE) {
       // Nothing to wait for: act on the press instead of the release. longFired stops the release re-firing it.
@@ -72,7 +73,8 @@ bool ReaderButtonBindings::handleButton(EpubActivity& act, const MappedInputMana
   if (!isPressed && state.active) {
     state.active = false;
     if (!state.longFired) {
-      dispatch(act, shortAction);
+      const bool held = act.mappedInput.getHeldTime() >= kLongPressMs;
+      dispatch(act, held && longAction != SystemSetting::BTN_ACTION_NONE ? longAction : shortAction);
       return true;
     }
     return false;  // long already fired on this press - don't also fire short on release

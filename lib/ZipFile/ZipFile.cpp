@@ -597,7 +597,8 @@ uint8_t* ZipFile::readFileToMemory(const char* filename, size_t* size, const boo
   return data;
 }
 
-bool ZipFile::readFileToStream(const char* filename, Print& out, const size_t chunkSize) {
+bool ZipFile::readFileToStream(const char* filename, Print& out, const size_t chunkSize,
+                               const std::function<bool()>& shouldAbort) {
   const bool wasOpen = isOpen();
   if (!wasOpen && !open()) {
     return false;
@@ -639,7 +640,11 @@ bool ZipFile::readFileToStream(const char* filename, Print& out, const size_t ch
         return false;
       }
 
-      out.write(buffer, dataRead);
+      if ((shouldAbort && shouldAbort()) || out.write(buffer, dataRead) != dataRead) {
+        free(buffer);
+        if (!wasOpen) close();
+        return false;
+      }
       remaining -= dataRead;
     }
 
@@ -691,6 +696,13 @@ bool ZipFile::readFileToStream(const char* filename, Print& out, const size_t ch
     size_t outputCursor = 0;
 
     while (true) {
+      if (shouldAbort && shouldAbort()) {
+        if (!wasOpen) close();
+        free(outputBuffer);
+        free(fileReadBuffer);
+        free(inflator);
+        return false;
+      }
       if (fileReadBufferCursor >= fileReadBufferFilledBytes) {
         if (fileRemainingBytes == 0) {
           break;

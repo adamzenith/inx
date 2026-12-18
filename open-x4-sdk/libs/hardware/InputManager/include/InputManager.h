@@ -97,7 +97,7 @@ class InputManager {
   void poll();
 
   /** True if a button is down, or a press/release latched by #poll() is waiting for the next #update(). */
-  bool hasPendingActivity() const { return currentState != 0 || latchedPressed != 0 || latchedReleased != 0; }
+  bool hasPendingActivity() const { return currentState != 0 || queued != 0; }
 
   static const char* getButtonName(uint8_t buttonIndex);
 
@@ -110,14 +110,20 @@ class InputManager {
   uint8_t pressedEvents;
   uint8_t releasedEvents;
   uint8_t pendingInjectPress{0};
-  uint8_t latchedPressed{0};
-  uint8_t latchedReleased{0};
+  // Keep the sampled state separate from what the consumer has seen.
+  struct Edge {
+    unsigned long time;
+    uint8_t state;
+  };
+  static constexpr uint8_t capacity = 16;
+  Edge edges[capacity]{};
+  uint8_t head = 0, queued = 0, delivered = 0;
+  unsigned long deliveredStart = 0, duration = 0;
   unsigned long lastDebounceTime;
-  unsigned long buttonPressStart;
-  unsigned long buttonPressFinish;
-  // Serialises sample() and the latch hand-over between #poll() on another task and #update() on the main
-  // loop. A mutex rather than a critical section: analogRead() may block on the ADC driver's own lock.
+  // Serialises sampling and the edge queue between #poll() on another task and #update() on the main loop.
+  // A mutex rather than a critical section: analogRead() may block on the ADC driver's own lock.
   SemaphoreHandle_t sampleMutex = nullptr;
+  void sampleAndQueue();
 
   static constexpr int NUM_BUTTONS_1 = 4;
   static const int ADC_RANGES_1[];

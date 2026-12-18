@@ -14,6 +14,7 @@
 #include <new>
 
 #include "Page.h"
+#include "ReplaceFile.h"
 #include "hyphenation/Hyphenator.h"
 #include "parsers/ChapterHtmlSlimParser.h"
 
@@ -105,7 +106,7 @@ bool Section::loadSectionFile(const int fontId, const float lineCompression, con
                               const bool extraParagraphSpacing, const uint8_t paragraphAlignment,
                               const uint16_t viewportWidth, const uint16_t viewportHeight,
                               const bool hyphenationEnabled, const bool respectCssParagraphIndent,
-                              const bool bionicReadingEnabled) {
+                              const bool bionicReadingEnabled, const bool headerOnly) {
   if (file) {
     file.close();
   }
@@ -114,7 +115,8 @@ bool Section::loadSectionFile(const int fontId, const float lineCompression, con
 
   if (!SdMan.openFileForRead("SCT", filePath, file)) return false;
 
-  uint8_t version;
+  if (file.fileSize() < HEADER_SIZE) return false;
+  uint8_t version = 0;
   serialization::readPod(file, version);
   if (version != SECTION_FILE_VERSION) {
     file.close();
@@ -148,6 +150,7 @@ bool Section::loadSectionFile(const int fontId, const float lineCompression, con
   serialization::readPod(file, storedPageCount);
   serialization::readPod(file, storedLutOffset);
 
+  if (file.position() != HEADER_SIZE) return false;
   bool settingsMatch = true;
   settingsMatch &= (storedFontId == fontId);
   settingsMatch &= (abs(storedLineCompression - lineCompression) < 0.001f);
@@ -162,14 +165,14 @@ bool Section::loadSectionFile(const int fontId, const float lineCompression, con
 
   if (!settingsMatch) {
     file.close();
-    clearCache();
     return false;
   }
 
   pageCount = storedPageCount;
   lutOffset = storedLutOffset;
 
-  if (pageCount == 0 || lutOffset == 0) {
+  if (!pageCount || lutOffset <= HEADER_SIZE ||
+      static_cast<uint64_t>(lutOffset) + sizeof(uint32_t) * pageCount > file.fileSize()) {
     Serial.printf("[%lu] [SCT] loadSectionFile: invalid empty section cache spine=%d pages=%u lut=%lu file=%s\n",
                   millis(), spineIndex, static_cast<unsigned>(pageCount), static_cast<unsigned long>(lutOffset),
                   filePath.c_str());
@@ -178,12 +181,24 @@ bool Section::loadSectionFile(const int fontId, const float lineCompression, con
     return false;
   }
 
+  if (headerOnly) return true;
   if (pageCount > 0 && pageCount <= MAX_CACHED_PAGE_OFFSETS && lutOffset > 0) {
     try {
       pageOffsets.resize(pageCount);
-      file.seek(lutOffset);
-      // One bulk read for the whole LUT (same bytes as pageCount sequential readPod calls).
-      file.read(reinterpret_cast<uint8_t*>(pageOffsets.data()), sizeof(pageOffsets[0]) * pageCount);
+      const size_t bytes = sizeof(pageOffsets[0]) * pageCount;
+      if (!file.seek(lutOffset) || file.read(reinterpret_cast<uint8_t*>(pageOffsets.data()), bytes) != bytes) {
+        pageOffsets.clear();
+        file.close();
+        return false;
+      }
+      uint32_t previous = 0;
+      for (uint32_t pos : pageOffsets) {
+        if (pos < HEADER_SIZE || pos >= lutOffset || pos <= previous) {
+          file.close();
+          return false;
+        }
+        previous = pos;
+      }
     } catch (...) {
       pageOffsets.clear();
     }
@@ -294,14 +309,17 @@ std::unique_ptr<Page> Section::loadCachedPage(const std::string& cachePath, cons
   }
 
   uint32_t pagePos = 0;
-  sectionFile.seek(storedLutOffset + sizeof(uint32_t) * pageNumber);
-  serialization::readPod(sectionFile, pagePos);
-  if (pagePos == 0) {
+  if (storedLutOffset <= HEADER_SIZE ||
+      static_cast<uint64_t>(storedLutOffset) + sizeof(uint32_t) * storedPageCount > sectionFile.fileSize() ||
+      !sectionFile.seek(storedLutOffset + sizeof(uint32_t) * pageNumber) ||
+      sectionFile.read(&pagePos, sizeof(pagePos)) != sizeof(pagePos))
+    return nullptr;
+  if (pagePos < HEADER_SIZE || pagePos >= storedLutOffset) {
     sectionFile.close();
     return nullptr;
   }
 
-  sectionFile.seek(pagePos);
+  if (!sectionFile.seek(pagePos)) return nullptr;
   auto page = Page::deserialize(sectionFile);
   sectionFile.close();
   return page;
@@ -334,6 +352,7 @@ bool Section::createSectionFile(const int fontId, const int headerFontId, const 
                                 const bool warmImageDisplayCache, const ImageRenderMode warmImageRenderMode,
                                 const bool warmImageQuality, const int warmImageYOffset,
                                 const std::function<bool()>& shouldAbort) {
+  empty_ = false;
   aborted_ = false;
   if (shouldAbort && shouldAbort()) {
     aborted_ = true;
@@ -366,7 +385,13 @@ bool Section::createSectionFile(const int fontId, const int headerFontId, const 
           millis(), attempt + 1, spineIndex, localPath.c_str(), tmpHtmlPath.c_str(), epub->getPath().c_str());
       continue;
     }
-    success = epub->readItemContentsToStream(localPath, tmpHtml, 1024);
+    success = epub->readItemContentsToStream(localPath, tmpHtml, 1024, shouldAbort) && tmpHtml.sync();
+    if (shouldAbort && shouldAbort()) {
+      aborted_ = true;
+      tmpHtml.close();
+      SdMan.remove(tmpHtmlPath.c_str());
+      return false;
+    }
     const uint32_t tmpSize = tmpHtml.position();
     tmpHtml.close();
     Serial.printf(
@@ -409,7 +434,11 @@ bool Section::createSectionFile(const int fontId, const int headerFontId, const 
 
   Hyphenator::setPreferredLanguage(epub->getLanguage());
 
-  if (!SdMan.openFileForWrite("SCT", filePath, file)) return false;
+  const auto staged = filePath + ".building";
+  if (!SdMan.openFileForWrite("SCT", staged, file)) {
+    SdMan.remove(tmpHtmlPath.c_str());
+    return false;
+  }
 
   writeSectionFileHeader(fontId, lineCompression, wordSpacing, extraParagraphSpacing, paragraphAlignment, viewportWidth,
                          viewportHeight, hyphenationEnabled, respectCssParagraphIndent, bionicReadingEnabled);
@@ -438,7 +467,7 @@ bool Section::createSectionFile(const int fontId, const int headerFontId, const 
     Serial.printf("[%lu] [SCT] createSectionFile: aborted spine=%d pages-so-far=%u\n", millis(), spineIndex,
                   static_cast<unsigned>(pageCount));
     file.close();
-    SdMan.remove(filePath.c_str());
+    SdMan.remove(staged.c_str());
     pageCount = 0;
     return false;
   }
@@ -450,15 +479,16 @@ bool Section::createSectionFile(const int fontId, const int headerFontId, const 
         millis(), spineIndex, localPath.c_str(), filePath.c_str(), epub->getPath().c_str(), epub->getTitle().c_str(),
         static_cast<unsigned>(pageCount));
     file.close();
-    SdMan.remove(filePath.c_str());
+    SdMan.remove(staged.c_str());
     return false;
   }
 
   if (pageCount == 0) {
+    empty_ = true;
     Serial.printf("[%lu] [SCT] createSectionFile: zero-page section spine=%d href=%s book=%s title=%s\n", millis(),
                   spineIndex, localPath.c_str(), epub->getPath().c_str(), epub->getTitle().c_str());
     file.close();
-    SdMan.remove(filePath.c_str());
+    SdMan.remove(staged.c_str());
     return false;
   }
 
@@ -467,7 +497,7 @@ bool Section::createSectionFile(const int fontId, const int headerFontId, const 
       Serial.printf("[%lu] [SCT] createSectionFile: invalid LUT entry (page offset 0) spine=%d — discarding section\n",
                     millis(), spineIndex);
       file.close();
-      SdMan.remove(filePath.c_str());
+      SdMan.remove(staged.c_str());
       return false;
     }
   }
@@ -477,11 +507,19 @@ bool Section::createSectionFile(const int fontId, const int headerFontId, const 
     serialization::writePod(file, pos);
   }
 
-  file.seek(HEADER_SIZE - sizeof(uint32_t) - sizeof(pageCount));
+  if (file.position() != lutOffset + lut.size() * sizeof(uint32_t) ||
+      !file.seek(HEADER_SIZE - sizeof(uint32_t) - sizeof(pageCount))) {
+    file.close();
+    SdMan.remove(staged.c_str());
+    return false;
+  }
   serialization::writePod(file, pageCount);
   serialization::writePod(file, lutOffset);
+  const bool complete = file.position() == HEADER_SIZE && file.sync();
   file.close();
-  return true;
+  if (complete && commitReplacement(SdMan, staged, filePath)) return true;
+  SdMan.remove(staged.c_str());
+  return false;
 }
 
 /**
@@ -507,15 +545,13 @@ std::unique_ptr<Page> Section::loadPageFromSectionFile() {
       file.seek(HEADER_SIZE - sizeof(uint32_t));
       serialization::readPod(file, lutOffset);
     }
-    file.seek(lutOffset + sizeof(uint32_t) * currentPage);
-    serialization::readPod(file, pagePos);
+    if (lutOffset <= HEADER_SIZE || static_cast<uint64_t>(lutOffset) + sizeof(uint32_t) * pageCount > file.fileSize() ||
+        !file.seek(lutOffset + sizeof(uint32_t) * currentPage) ||
+        file.read(&pagePos, sizeof(pagePos)) != sizeof(pagePos))
+      return nullptr;
   }
 
-  if (pagePos == 0) {
-    return nullptr;
-  }
-
-  file.seek(pagePos);
+  if (pagePos < HEADER_SIZE || pagePos >= lutOffset || !file.seek(pagePos)) return nullptr;
   auto page = Page::deserialize(file);
 
   return page;
