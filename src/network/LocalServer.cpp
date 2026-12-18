@@ -6,6 +6,8 @@
 #include "LocalServer.h"
 
 #include <ArduinoJson.h>
+
+#include "ReplaceFile.h"
 #ifndef INX_SIMULATOR_WEB_ONLY
 #include <Epub.h>
 #include <Epub/Page.h>
@@ -1336,6 +1338,13 @@ void LocalServer::handleDownload() const {
 }
 
 static FsFile uploadFile;
+static String uploadStage;
+
+static void discardUpload() {
+  if (uploadFile) uploadFile.close();
+  if (!uploadStage.isEmpty()) SdMan.remove(uploadStage.c_str());
+  uploadStage = "";
+}
 static String uploadFileName;
 static String uploadPath = "/";
 static size_t uploadSize = 0;
@@ -1392,6 +1401,7 @@ void LocalServer::handleUpload() const {
   if (upload.status == UPLOAD_FILE_START) {
     esp_task_wdt_reset();
 
+    discardUpload();
     uploadFileName = upload.filename;
     uploadSize = 0;
     uploadSuccess = false;
@@ -1423,26 +1433,30 @@ void LocalServer::handleUpload() const {
     if (!filePath.endsWith("/")) filePath += "/";
     filePath += uploadFileName;
 
-    esp_task_wdt_reset();
-    if (SdMan.exists(filePath.c_str())) {
-      Serial.printf("[%lu] [WEB] [UPLOAD] Overwriting existing file: %s\n", millis(), filePath.c_str());
-      esp_task_wdt_reset();
-      SdMan.remove(filePath.c_str());
-    }
-
-    esp_task_wdt_reset();
-    if (!SdMan.openFileForWrite("WEB", filePath, uploadFile)) {
-      uploadError = "Failed to create file on SD card";
-      Serial.printf("[%lu] [WEB] [UPLOAD] FAILED to create file: %s\n", millis(), filePath.c_str());
+    if (uploadFileName.isEmpty() || uploadFileName.indexOf('/') >= 0 || uploadFileName.indexOf('\\') >= 0 ||
+        uploadFileName == "." || uploadFileName == "..") {
+      uploadError = "Invalid file name";
       return;
     }
-    esp_task_wdt_reset();
+    if (SdMan.exists(filePath.c_str())) {
+      FsFile existing = SdMan.open(filePath.c_str(), O_READ);
+      if (!existing || existing.isDirectory()) {
+        uploadError = "Cannot replace this destination";
+        return;
+      }
+    }
+    const String temp = filePath + ".inx-part";
+    uploadFile = SdMan.open(temp.c_str(), O_WRITE | O_CREAT | O_EXCL);
+    if (!uploadFile) {
+      uploadError = "Cannot create staging file. Check free space and existing .inx-part files.";
+      return;
+    }
+    uploadStage = temp;
 
     uploadBuffer = static_cast<uint8_t*>(std::malloc(UPLOAD_BUFFER_SIZE));
     if (!uploadBuffer) {
       uploadError = "Failed to allocate upload buffer";
-      uploadFile.close();
-      SdMan.remove(filePath.c_str());
+      discardUpload();
       Serial.printf("[%lu] [WEB] [UPLOAD] FAILED to allocate %d byte buffer\n", millis(), UPLOAD_BUFFER_SIZE);
       return;
     }
@@ -1465,7 +1479,8 @@ void LocalServer::handleUpload() const {
         if (uploadBufferPos >= UPLOAD_BUFFER_SIZE) {
           if (!flushUploadBuffer()) {
             uploadError = "Failed to write to SD card - disk may be full";
-            uploadFile.close();
+            discardUpload();
+            freeUploadBuffer();
             return;
           }
         }
@@ -1483,10 +1498,19 @@ void LocalServer::handleUpload() const {
     }
   } else if (upload.status == UPLOAD_FILE_END) {
     if (uploadFile) {
-      if (!flushUploadBuffer()) {
-        uploadError = "Failed to write final data to SD card";
+      if (!flushUploadBuffer() || !uploadFile.sync() || uploadFile.fileSize() != uploadSize ||
+          upload.totalSize != uploadSize) {
+        uploadError = "Incomplete file on SD card";
       }
       uploadFile.close();
+      String target = uploadPath;
+      if (!target.endsWith("/")) target += "/";
+      target += uploadFileName;
+      if (uploadError.isEmpty() && !commitReplacement(SdMan, uploadStage.c_str(), target.c_str())) {
+        uploadError = "Could not install file. Check destination and .inx-backup";
+      }
+      if (!uploadError.isEmpty()) discardUpload();
+      uploadStage = "";
       freeUploadBuffer();
 
       if (uploadError.isEmpty()) {
@@ -1507,14 +1531,7 @@ void LocalServer::handleUpload() const {
     }
   } else if (upload.status == UPLOAD_FILE_ABORTED) {
     freeUploadBuffer();
-    if (uploadFile) {
-      uploadFile.close();
-
-      String filePath = uploadPath;
-      if (!filePath.endsWith("/")) filePath += "/";
-      filePath += uploadFileName;
-      SdMan.remove(filePath.c_str());
-    }
+    discardUpload();
     uploadError = "Upload aborted";
     Serial.printf("[%lu] [WEB] Upload aborted\n", millis());
   }
@@ -1522,7 +1539,9 @@ void LocalServer::handleUpload() const {
 
 void LocalServer::handleUploadPost() const {
   if (uploadSuccess) {
+    server->sendHeader("X-Inx-Bytes", String(uploadSize));
     server->send(200, "text/plain", "File uploaded successfully: " + uploadFileName);
+    uploadSuccess = false;
   } else {
     const String error = uploadError.isEmpty() ? "Unknown error during upload" : uploadError;
     server->send(400, "text/plain", error);

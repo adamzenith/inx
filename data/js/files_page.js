@@ -98,101 +98,95 @@ function setUploadStatus(text, count, percent, visible) {
   document.getElementById("upload-progress").style.width = Math.max(0, Math.min(100, percent || 0)) + "%";
 }
 
-// The device serves one HTTP client at a time with keep-alive disabled, so a burst of uploads
-// intermittently loses a connection ("Failed to fetch"). Retry, pace, then verify sizes.
+// Keep transfers serial on the single-client device. Only retry transient errors.
 const UPLOAD_ATTEMPTS = 3;
-const UPLOAD_TIMEOUT_MS = 45000;
-const UPLOAD_GAP_MS = 150;
-
+let activeBatch;
+let hideUploadTimer;
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function uploadBlobOnce(blob, filename, destination, signal) {
-  const form = new FormData();
-  form.append("file", blob, filename);
-  const response = await fetch("/upload?path=" + encodeURIComponent(destination === "/" ? "" : destination), {
-    method: "POST",
-    body: form,
-    signal,
+function uploadBlobOnce(blob, filename, destination, signal, progress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const form = new FormData();
+    form.append("file", blob, filename);
+    xhr.open("POST", "/upload?path=" + encodeURIComponent(destination === "/" ? "" : destination));
+    let timer;
+    const abort = () => xhr.abort();
+    const resetTimer = () => {
+      clearTimeout(timer);
+      timer = setTimeout(abort, 45000);
+    };
+    xhr.upload.onprogress = (event) => {
+      resetTimer();
+      if (event.lengthComputable && event.total) progress(event.loaded / event.total);
+    };
+    xhr.onloadend = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      const bytes = xhr.getResponseHeader("X-Inx-Bytes");
+      if (xhr.status === 200 && bytes === String(blob.size)) return resolve();
+      const error = new Error(signal.aborted ? "Cancelled" : xhr.responseText || "Transfer unconfirmed");
+      error.retry = xhr.status === 0 || xhr.status >= 500;
+      reject(error);
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    resetTimer();
+    xhr.send(form);
   });
-  if (!response.ok) throw new Error((await response.text()) || "Upload failed");
 }
 
-async function uploadBlobToPath(blob, filename, destination) {
-  let lastError;
+async function uploadBlobToPath(blob, filename, destination, signal = new AbortController().signal, report = () => {}) {
   for (let attempt = 1; attempt <= UPLOAD_ATTEMPTS; attempt++) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
+    if (signal.aborted) throw new Error("Cancelled");
+    report(0, attempt);
     try {
-      await uploadBlobOnce(blob, filename, destination, controller.signal);
+      await uploadBlobOnce(blob, filename, destination, signal, (fraction) => report(fraction, attempt));
       return;
     } catch (error) {
-      lastError = controller.signal.aborted ? new Error("timed out") : error;
-      if (attempt < UPLOAD_ATTEMPTS) await sleep(400 * attempt);
-    } finally {
-      clearTimeout(timer);
+      if (signal.aborted || !error.retry || attempt === UPLOAD_ATTEMPTS) throw error;
+      await sleep(400 * attempt);
     }
-  }
-  throw lastError;
-}
-
-// Returns the files whose on-device size does not match, or null if the listing was unreadable.
-async function verifyUploads(files, destination) {
-  try {
-    const response = await fetch("/api/files?path=" + encodeURIComponent(destination));
-    if (!response.ok) return null;
-    const sizes = new Map();
-    for (const entry of await response.json()) {
-      if (!entry.isDirectory) sizes.set(entry.name, entry.size);
-    }
-    return Array.from(files).filter((file) => sizes.get(file.name) !== file.size);
-  } catch (error) {
-    return null;
   }
 }
 
 async function uploadFiles(files, destination) {
-  if (!files.length) return;
-  setUploadStatus("Uploading files", "0/" + files.length, 0, true);
+  if (!files.length || activeBatch) return;
+  clearTimeout(hideUploadTimer);
+  const batch = new AbortController();
+  activeBatch = batch;
+  const cancel = document.getElementById("cancel-upload");
+  cancel.hidden = false;
+  cancel.onclick = () => batch.abort();
   const failures = [];
-  for (let index = 0; index < files.length; index++) {
-    const file = files[index];
-    setUploadStatus("Uploading " + file.name, index + 1 + "/" + files.length, (index / files.length) * 100, true);
-    try {
-      await uploadBlobToPath(file, file.name, destination);
-    } catch (error) {
-      failures.push(file);
-    }
-    if (index + 1 < files.length) await sleep(UPLOAD_GAP_MS);
-  }
-
-  const mismatched = await verifyUploads(files, destination);
-  let outstanding = mismatched === null ? failures : mismatched;
-  if (mismatched && mismatched.length) {
-    setUploadStatus("Re-uploading " + mismatched.length + " file(s)", "", 100, true);
-    for (const file of mismatched) {
+  let completed = 0;
+  try {
+    for (const [index, file] of Array.from(files).entries()) {
+      if (batch.signal.aborted) break;
       try {
-        await uploadBlobToPath(file, file.name, destination);
+        await uploadBlobToPath(file, file.name, destination, batch.signal, (fraction, attempt) => {
+          const label = attempt === 1 ? "Uploading " : "Attempt " + attempt + " · ";
+          setUploadStatus(label + file.name, (index + 1) + "/" + files.length + " · " +
+            Math.floor(file.size * fraction / 1024) + "/" + Math.ceil(file.size / 1024) + " KiB",
+            100 * (index + fraction) / files.length, true);
+        });
+        completed++;
       } catch (error) {
-        // Reported below via the verification pass.
+        if (!batch.signal.aborted) failures.push(file.name + " (" + error.message + ")");
       }
-      await sleep(UPLOAD_GAP_MS);
+      if (index + 1 < files.length) await sleep(150);
     }
-    const stillBad = await verifyUploads(files, destination);
-    if (stillBad !== null) outstanding = stillBad;
+  } finally {
+    cancel.hidden = true;
+    cancel.onclick = null;
+    activeBatch = null;
   }
-
-  const completed = files.length - outstanding.length;
-  setUploadStatus("Upload complete", completed + "/" + files.length, 100, true);
+  const summary = (batch.signal.aborted ? "Cancelled · " : "") + completed + "/" + files.length + " uploaded";
+  setUploadStatus(summary, "", 100 * completed / files.length, true);
+  showToast(summary + (failures.length ? " · " + failures.join(", ") : ""), completed !== files.length);
+  hideUploadTimer = setTimeout(() => setUploadStatus("", "", 0, false), 3000);
   await hydrate();
-  showToast(
-    outstanding.length
-      ? completed + " uploaded, failed: " + outstanding.map((file) => file.name).join(", ")
-      : completed + " file(s) uploaded",
-    outstanding.length > 0
-  );
-  setTimeout(() => setUploadStatus("", "", 0, false), 1800);
 }
 
 function getSelectedItems() {
