@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 
 /**
  * @file ZipFile.h
@@ -83,7 +84,8 @@ class ZipFile {
   int fillUncompressedSizes(std::vector<SizeTarget>& targets, std::vector<uint32_t>& sizes);
 
   uint8_t* readFileToMemory(const char* filename, size_t* size = nullptr, bool trailingNullByte = false);
-  bool readFileToStream(const char* filename, Print& out, size_t chunkSize);
+  bool readFileToStream(const char* filename, Print& out, size_t chunkSize,
+                        const std::function<bool()>& shouldAbort = nullptr);
 };
 
 /**

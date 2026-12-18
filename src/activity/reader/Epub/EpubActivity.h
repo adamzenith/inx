@@ -136,7 +136,12 @@ class EpubActivity final : public ActivityWithSubactivity {
   static constexpr unsigned long kPreloadIdleDelayMs = 400;
   /** A page turn's progress save is deferred until the reader has been idle this long, keeping the SD write
    *  (and the book.bin reads behind calculateProgress) off the page-turn path. onExit() always flushes. */
+  bool emptySection_ = false;
   bool progressDirty_ = false;
+  bool progressWarningShown_ = false;
+  BookProgress::Data pendingProgress_{};
+  void flushProgress(bool saveRecentNow);
+  int initialReadingSpine() const;
   unsigned long progressDirtyAt_ = 0;
   static constexpr unsigned long kProgressSaveIdleMs = 1500;
   /** The page after the one on screen, deserialized while the panel refreshes (or when a page button goes down)
@@ -152,7 +157,8 @@ class EpubActivity final : public ActivityWithSubactivity {
 
   int lastGoodSpineIndex_ = 0;
   int lastGoodPageNumber_ = 0;
-  bool chapterRecoveryAttempted_ = false;
+  bool chapterError_ = false;
+  unsigned long summaryShownAt_ = 0;
 
   SettingsDrawer* settingsDrawer = nullptr;
   bool settingsDrawerVisible = false;

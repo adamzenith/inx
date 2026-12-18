@@ -29,6 +29,7 @@ class Section {
   FsFile file;
   uint32_t lutOffset = 0;
   std::vector<uint32_t> pageOffsets;
+  bool empty_ = false;
   bool aborted_ = false;
 
   /**
@@ -92,7 +93,8 @@ class Section {
    */
   bool loadSectionFile(int fontId, float lineCompression, float wordSpacing, bool extraParagraphSpacing,
                        uint8_t paragraphAlignment, uint16_t viewportWidth, uint16_t viewportHeight,
-                       bool hyphenationEnabled, bool respectCssParagraphIndent, bool bionicReadingEnabled);
+                       bool hyphenationEnabled, bool respectCssParagraphIndent, bool bionicReadingEnabled,
+                       bool headerOnly = false);
   bool loadSectionFileForPreview(int* outFontId = nullptr);
   static std::unique_ptr<Page> loadCachedPage(const std::string& cachePath, int spineIndex, int pageNumber);
 
@@ -136,6 +138,7 @@ class Section {
    * to a real build failure). In that case neither the section .bin nor the temp chapter HTML is left behind,
    * so the build can simply be retried later.
    */
+  bool wasEmpty() const { return empty_; }
   bool wasAborted() const { return aborted_; }
 
   /**

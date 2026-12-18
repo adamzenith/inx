@@ -44,7 +44,7 @@ bool BookProgress::save(const Data& data) const {
     }
   }
 
-  bool success = (f.write(&data, sizeof(Data)) == sizeof(Data));
+  bool success = (f.write(&data, sizeof(Data)) == sizeof(Data)) && f.sync();
   f.close();
   return success;
 }

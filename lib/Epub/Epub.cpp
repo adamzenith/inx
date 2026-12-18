@@ -141,7 +141,8 @@ bool Epub::extractItemToPath(const std::string& itemHref, const std::string& out
  * @param chunkSize Size of chunks to read at a time
  * @return true if the file was successfully read, false otherwise
  */
-bool Epub::readItemContentsToStream(const std::string& itemHref, Print& out, const size_t chunkSize) const {
+bool Epub::readItemContentsToStream(const std::string& itemHref, Print& out, const size_t chunkSize,
+                                    const std::function<bool()>& shouldAbort) const {
   if (itemHref.empty()) return false;
 
   std::string path = itemHref;
@@ -149,7 +150,7 @@ bool Epub::readItemContentsToStream(const std::string& itemHref, Print& out, con
 
   Serial.printf("[EBP] Zip Request: %s\n", path.c_str());
 
-  return ZipFile(filepath, zipIndex()).readFileToStream(path.c_str(), out, chunkSize);
+  return ZipFile(filepath, zipIndex()).readFileToStream(path.c_str(), out, chunkSize, shouldAbort);
 }
 
 void Epub::ZipIndexDeleter::operator()(ZipCentralDirIndex* index) const { delete index; }
@@ -577,6 +578,8 @@ bool Epub::load(const bool buildIfMissing) {
 
   parsedCssParser_.reset();
   parsedCssLoaded_ = false;
+  bookSize_ = 0;
+  progressSpine_ = -1;
   bookMetadataCache.reset(new BookMetadataCache(cachePath));
 
   if (bookMetadataCache->load()) {
@@ -637,6 +640,8 @@ bool Epub::load(const bool buildIfMissing) {
   bookMetadataCache->endWrite();
   bookMetadataCache->buildBookBin(filepath, meta);
   bookMetadataCache->cleanupTmpFiles();
+  bookSize_ = 0;
+  progressSpine_ = -1;
   bookMetadataCache.reset(new BookMetadataCache(cachePath));
   return bookMetadataCache->load();
 }
@@ -657,6 +662,28 @@ bool Epub::clearCache() {
     bookMetadataCache.reset();
   }
 
+  progressSpine_ = -1;
+  bookSize_ = 0;
+  return clearGeneratedFiles(cachePath);
+}
+
+bool Epub::clearGeneratedFiles(const std::string& cachePath) {
+  bool ok = true;
+  for (const char* name : {"/book.bin", "/parsed_css.bin", "/cover.bmp", "/cover_crop.bmp", "/cover.jpg",
+                           "/cover_crop.jpg", "/thumb.bmp", "/thumb.jpg", "/small_thumb.bmp"}) {
+    const auto path = cachePath + name;
+    if (SdMan.exists(path.c_str()) && !SdMan.remove(path.c_str())) ok = false;
+  }
+  for (const char* name : {"/images", "/sections"}) {
+    const auto path = cachePath + name;
+    if (SdMan.exists(path.c_str()) && !SdMan.removeDir(path.c_str())) ok = false;
+  }
+  return ok;
+}
+
+bool Epub::deleteAllBookData() {
+  bookMetadataCache.reset();
+  parsedCssParser_.reset();
   if (SdMan.exists(cachePath.c_str())) {
     return SdMan.removeDir(cachePath.c_str());
   }
@@ -1102,7 +1129,8 @@ int Epub::getSpineIndexForInitialOpen() const {
  */
 size_t Epub::getBookSize() const {
   int count = getSpineItemsCount();
-  return (count > 0) ? getCumulativeSpineItemSize(count - 1) : 0;
+  if (!bookSize_ && count > 0) bookSize_ = getCumulativeSpineItemSize(count - 1);
+  return bookSize_;
 }
 
 /**
@@ -1115,8 +1143,16 @@ size_t Epub::getBookSize() const {
 float Epub::calculateProgress(int currentSpineIndex, float currentSpineRead) const {
   size_t total = getBookSize();
   if (total == 0) return 0.0f;
-  size_t prev = (currentSpineIndex > 0) ? getCumulativeSpineItemSize(currentSpineIndex - 1) : 0;
-  size_t current = getCumulativeSpineItemSize(currentSpineIndex) - prev;
-  float progressed = static_cast<float>(prev) + (currentSpineRead * current);
+  if (currentSpineIndex >= getSpineItemsCount()) return 1.0f;
+  if (currentSpineIndex < 0) return 0.0f;
+  if (progressSpine_ != currentSpineIndex) {
+    const size_t start = currentSpineIndex ? getCumulativeSpineItemSize(currentSpineIndex - 1) : 0;
+    const size_t end = getCumulativeSpineItemSize(currentSpineIndex);
+    if (end < start || end > total || !end) return 0;
+    progressStart_ = start;
+    progressEnd_ = end;
+    progressSpine_ = currentSpineIndex;
+  }
+  float progressed = progressStart_ + currentSpineRead * (progressEnd_ - progressStart_);
   return progressed / static_cast<float>(total);
 }

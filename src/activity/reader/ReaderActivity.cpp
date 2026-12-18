@@ -7,12 +7,14 @@
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <miniz.h>
 
 #include <functional>
 
 #include "Epub.h"
 #include "Epub/EpubActivity.h"
 #include "Mobi.h"
+#include "ReplaceFile.h"
 #include "Txt.h"
 #include "TxtReaderActivity.h"
 #include "Xtc.h"
@@ -136,9 +138,34 @@ std::unique_ptr<Epub> ReaderActivity::loadEpubFromMobi(const std::string& path) 
   SdMan.mkdir(cacheDir.c_str());
   const std::string cachedEpubPath = cacheDir + "/" + std::to_string(std::hash<std::string>{}(path)) + ".epub";
 
-  if (!SdMan.exists(cachedEpubPath.c_str())) {
-    if (!Mobi::convertToEpub(path, cachedEpubPath)) {
-      return nullptr;
+  // File names and byte counts can both survive replacement. Stream the fingerprint
+  // without retaining the source in RAM, and keep the converted book's path stable.
+  const std::string stampPath = cachedEpubPath + ".source";
+  FsFile source = SdMan.open(path.c_str(), O_READ);
+  if (!source) return nullptr;
+  uint32_t stamp[] = {1, static_cast<uint32_t>(source.fileSize()), MZ_CRC32_INIT};
+  uint8_t bytes[1024];
+  while (source.position() < source.fileSize()) {
+    const int count = source.read(bytes, sizeof(bytes));
+    if (count <= 0) return nullptr;
+    stamp[2] = mz_crc32(stamp[2], bytes, count);
+    yield();
+  }
+  source.close();
+  FsFile stampFile = SdMan.open(stampPath.c_str(), O_READ);
+  uint32_t old[3]{};
+  const bool matches =
+      stampFile && stampFile.read(old, sizeof(old)) == sizeof(old) && memcmp(old, stamp, sizeof(old)) == 0;
+  stampFile.close();
+  if (!matches || !SdMan.exists(cachedEpubPath.c_str())) {
+    const auto staged = cachedEpubPath + ".building";
+    if (!Mobi::convertToEpub(path, staged)) return nullptr;
+    if (SdMan.exists(stampPath.c_str()) && !SdMan.remove(stampPath.c_str())) return nullptr;
+    if (!commitReplacement(SdMan, staged, cachedEpubPath)) return nullptr;
+    if (!Epub(cachedEpubPath).clearCache()) return nullptr;
+    if (SdMan.openFileForWrite("MOBI", stampPath, stampFile)) {
+      stampFile.write(stamp, sizeof(stamp));
+      stampFile.close();
     }
   }
 
