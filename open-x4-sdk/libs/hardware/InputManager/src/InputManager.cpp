@@ -10,13 +10,7 @@ const int InputManager::ADC_RANGES_2[] = {ADC_NO_BUTTON, 1120, INT32_MIN};
 const char* InputManager::BUTTON_NAMES[] = {"Back", "Confirm", "Left", "Right", "Up", "Down", "Power"};
 
 InputManager::InputManager()
-    : currentState(0),
-      lastState(0),
-      pressedEvents(0),
-      releasedEvents(0),
-      lastDebounceTime(0),
-      buttonPressStart(0),
-      buttonPressFinish(0) {}
+    : currentState(0), lastState(0), pressedEvents(0), releasedEvents(0), lastDebounceTime(0) {}
 
 void InputManager::begin() {
   pinMode(BUTTON_ADC_PIN_1, INPUT);
@@ -79,14 +73,6 @@ void InputManager::sample(const unsigned long currentTime, uint8_t& outPressed, 
       outPressed = state & ~currentState;
       outReleased = currentState & ~state;
 
-      if (outPressed > 0 && currentState == 0) {
-        buttonPressStart = currentTime;
-      }
-
-      if (outReleased > 0 && state == 0) {
-        buttonPressFinish = currentTime;
-      }
-
       currentState = state;
     }
   }
@@ -95,19 +81,37 @@ void InputManager::sample(const unsigned long currentTime, uint8_t& outPressed, 
 void InputManager::poll() {
   uint8_t pressed = 0;
   uint8_t released = 0;
-  sample(millis(), pressed, released);
-  latchedPressed |= pressed;
-  latchedReleased |= released;
+  const unsigned long now = millis();
+  sample(now, pressed, released);
+  if (!pressed && !released) return;
+  // On saturation preserve the oldest edges and always converge on physical state.
+  if (queued < capacity) ++queued;
+  edges[(head + queued - 1) % capacity] = {now, currentState};
 }
 
 void InputManager::update() {
-  sample(millis(), pressedEvents, releasedEvents);
-
-  if (latchedPressed != 0 || latchedReleased != 0) {
-    pressedEvents |= latchedPressed;
-    releasedEvents |= latchedReleased;
-    latchedPressed = 0;
-    latchedReleased = 0;
+  poll();
+  pressedEvents = releasedEvents = 0;
+  if (queued) {
+    const auto pop = [this]() {
+      const Edge edge = edges[head];
+      head = (head + 1) % capacity;
+      --queued;
+      return edge;
+    };
+    const Edge edge = pop();
+    pressedEvents = edge.state & ~delivered;
+    releasedEvents = delivered & ~edge.state;
+    if (!delivered && edge.state) deliveredStart = edge.time;
+    delivered = edge.state;
+    if (!delivered) duration = edge.time - deliveredStart;
+    // Deliver a complete isolated gesture in one frame. Do not fold chord transitions.
+    if (pressedEvents && !releasedEvents && queued && !edges[head].state && delivered == pressedEvents &&
+        !(delivered & (delivered - 1))) {
+      duration = pop().time - deliveredStart;
+      releasedEvents = delivered;
+      delivered = 0;
+    }
   }
 
   if (pendingInjectPress != 0) {
@@ -116,7 +120,7 @@ void InputManager::update() {
   }
 }
 
-bool InputManager::isPressed(const uint8_t buttonIndex) const { return currentState & (1 << buttonIndex); }
+bool InputManager::isPressed(const uint8_t buttonIndex) const { return delivered & (1 << buttonIndex); }
 
 bool InputManager::wasPressed(const uint8_t buttonIndex) const { return pressedEvents & (1 << buttonIndex); }
 
@@ -127,11 +131,7 @@ bool InputManager::wasReleased(const uint8_t buttonIndex) const { return release
 bool InputManager::wasAnyReleased() const { return releasedEvents > 0; }
 
 unsigned long InputManager::getHeldTime() const {
-  if (currentState > 0) {
-    return millis() - buttonPressStart;
-  }
-
-  return buttonPressFinish - buttonPressStart;
+  return delivered ? (queued ? edges[head].time : millis()) - deliveredStart : duration;
 }
 
 const char* InputManager::getButtonName(const uint8_t buttonIndex) {
